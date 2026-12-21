@@ -1,3 +1,4 @@
+import adminRouter from './admin.js';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -11,11 +12,10 @@ import { OAuth2Client } from 'google-auth-library';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { User, Product, Order, Inquiry, Verification, Category, Review } from './models.js';
-import { recommend } from './related.js';
+import { User, Product, Order, Inquiry, Verification, Category } from './models.js';
 
 const { DATABASE, JWT_SECRET, STRIPE_API_KEY, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS,
-  GOOGLE_CLIENT_ID, FACEBOOK_APP_ID, FACEBOOK_APP_SECRET, ADMIN_EMAILS = '' } = process.env;
+  GOOGLE_CLIENT_ID, FACEBOOK_APP_ID, FACEBOOK_APP_SECRET } = process.env;
 const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:5173';
 if (!DATABASE || !JWT_SECRET) throw new Error('Set DATABASE and JWT_SECRET in backend/.env');
 
@@ -23,7 +23,6 @@ const SELLER_TYPES = ['retailer', 'manufacturer', 'wholesaler'];
 // The buying chain: each role can only see, buy from and contact the seller type on its right
 const SELLERS_FOR = { customer: 'retailer', retailer: 'wholesaler', wholesaler: 'manufacturer' };
 const DEFAULT_CATEGORIES = ['Electronics', 'Clothing', 'Home', 'Beauty', 'Food', 'Machinery'];
-const admins = ADMIN_EMAILS.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
 const google = new OAuth2Client();
 
 const app = express();
@@ -86,15 +85,16 @@ const auth = (role) => (req, res, next) => {
   if (role && group !== role) return res.status(403).json({ message: 'Your account type cannot do this' });
   next();
 };
+// Admin = the user's "admin" field in the database is 1
 const adminOnly = async (req, res, next) => {
   req.user = readToken(req);
   const user = await User.findById(req.user.id);
-  if (!user || !admins.includes(user.email)) fail(403, 'Admins only');
+  if (!user || user.admin !== 1) fail(403, 'Admins only');
   next();
 };
 const session = (u) => ({
   token: jwt.sign({ id: u.id, role: u.role }, JWT_SECRET, { expiresIn: '7d' }),
-  user: { id: u.id, name: u.name, email: u.email, role: u.role, isAdmin: admins.includes(u.email) },
+  user: { id: u.id, name: u.name, email: u.email, role: u.role, isAdmin: u.admin === 1 },
 });
 const mail = async (to, subject, text) => {
   if (!SMTP_HOST) return;
@@ -165,14 +165,9 @@ app.post('/api/auth/facebook', async (req, res) => {
 });
 
 // Seller application
-
-const EDIT_WINDOW_MS = 24 * 60 * 60 * 1000; // a submitted application can be edited for 24 hours
-
 app.get('/api/verification', auth(), async (req, res) => {
   const v = await Verification.findOne({ user: req.user.id }).select('-documents.file').lean();
-  if (!v) return res.json({ status: 'none', serverNow: Date.now() });
-  const editUntil = v.editUntil || new Date(new Date(v.createdAt).getTime() + EDIT_WINDOW_MS);
-  res.json({ ...v, editUntil, serverNow: Date.now() });
+  res.json(v || { status: 'none' });
 });
 app.post('/api/verification', auth('customer'), docUpload, async (req, res) => {
   const uploaded = Object.values(req.files || {}).flat();
@@ -183,22 +178,10 @@ app.post('/api/verification', auth('customer'), docUpload, async (req, res) => {
     if (!/^\d{9}$/.test(clean('pan'))) fail(400, 'PAN must be 9 digits');
     if (clean('vat') && !/^\d{9}$/.test(clean('vat'))) fail(400, 'VAT number must be 9 digits');
     if (clean('agree') !== 'true') fail(400, 'You must accept the seller agreement');
+    if (REQUIRED_DOCS.some((k) => !req.files?.[k]?.[0])) fail(400, 'Upload all required documents');
 
     const old = await Verification.findOne({ user: req.user.id });
-    if (old?.status === 'approved') fail(409, 'Your application was already approved');
-    const editing = old?.status === 'pending';
-    const deadline = editing ? (old.editUntil || new Date(old.createdAt.getTime() + EDIT_WINDOW_MS)) : null;
-    if (editing && Date.now() > deadline.getTime()) fail(403, 'The 24-hour edit window has closed. Your application can no longer be changed.');
-
-    // Documents already uploaded are kept unless a new file is sent for the same slot
-    const have = new Set((old?.documents || []).map((d) => d.key));
-    if (REQUIRED_DOCS.some((k) => !req.files?.[k]?.[0] && !have.has(k))) fail(400, 'Upload all required documents');
-    const replaced = (old?.documents || []).filter((d) => req.files?.[d.key]?.[0]);
-    const kept = (old?.documents || []).filter((d) => !req.files?.[d.key]?.[0])
-      .map((d) => ({ key: d.key, file: d.file, originalName: d.originalName }));
-    const fresh = DOC_KEYS.filter((k) => req.files?.[k]?.[0]).map((k) => ({
-      key: k, file: req.files[k][0].filename, originalName: req.files[k][0].originalname,
-    }));
+    if (old?.status === 'pending') fail(409, 'Your application is already under review');
 
     const data = {
       role: clean('role'),
@@ -213,24 +196,20 @@ app.post('/api/verification', auth('customer'), docUpload, async (req, res) => {
       agreedAt: new Date(),
       status: 'pending',
       note: '',
-      documents: [...kept, ...fresh],
-      // editing keeps the original deadline; a first (or new) application starts a fresh 24 hours
-      editUntil: editing ? deadline : new Date(Date.now() + EDIT_WINDOW_MS),
-      revisions: editing ? (old.revisions || 0) + 1 : 0,
+      documents: DOC_KEYS.filter((k) => req.files?.[k]?.[0]).map((k) => ({
+        key: k, file: req.files[k][0].filename, originalName: req.files[k][0].originalname,
+      })),
     };
+    const oldFiles = old?.documents?.map((d) => d.file) || [];
     if (old) await Object.assign(old, data).save();
     else await Verification.create({ ...data, user: req.user.id });
-    replaced.forEach((d) => removeDoc(d.file));
+    oldFiles.forEach(removeDoc);
     res.status(201).json({ ok: true });
   } catch (e) {
     uploaded.forEach((f) => removeDoc(f.filename));
     throw e;
   }
 });
-
-
-
-
 app.get('/api/admin/verifications', adminOnly, async (req, res) =>
   res.json(await Verification.find({ status: 'pending' }).populate('user', 'name email').select('-documents.file').sort('createdAt')));
 app.get('/api/admin/verifications/:id/documents/:key', adminOnly, async (req, res) => {
@@ -327,134 +306,6 @@ app.delete('/api/products/:id', auth('retailer'), async (req, res) => {
   const p = await Product.findOneAndDelete({ _id: req.params.id, retailer: req.user.id });
   if (p) [...(p.images || []), ...(p.videos || []), p.image].filter(Boolean).forEach(removeMedia);
   res.json({ ok: true });
-});
-
-// Product page: one product, similar products, reviews
-const findVisible = async (req) => {
-  if (!mongoose.isValidObjectId(req.params.id)) fail(404, 'Product not found');
-  const me = viewer(req);
-  const p = await Product.findById(req.params.id).populate('retailer', 'name role');
-  if (!p?.retailer) fail(404, 'Product not found');
-  const mine = String(p.retailer._id) === me.id;
-  if (!mine && p.retailer.role !== SELLERS_FOR[me.role]) fail(404, 'Product not found'); // same buying-chain rule as the product list
-  return { p, me };
-};
-const average = (rows) => (rows.length ? rows.reduce((s, r) => s + r.rating, 0) / rows.length : 0);
-const summary = (rows, me) => ({
-  count: rows.length,
-  avg: average(rows),
-  breakdown: [5, 4, 3, 2, 1].map((n) => rows.filter((r) => r.rating === n).length),
-  list: rows.slice(0, 50).map((r) => ({
-    _id: r._id, rating: r.rating, text: r.text, authorName: r.authorName,
-    createdAt: r.createdAt, mine: String(r.author) === me.id,
-  })),
-});
-
-app.get('/api/products/:id', async (req, res) => {
-  const { p } = await findVisible(req);
-  const [sold] = await Order.aggregate([
-    { $match: { status: 'paid', 'items.product': p._id } },
-    { $unwind: '$items' },
-    { $match: { 'items.product': p._id } },
-    { $group: { _id: null, qty: { $sum: '$items.qty' } } },
-  ]);
-  const rows = await Review.find({ kind: 'product', product: p._id }).select('rating').lean();
-  res.json({ ...p.toObject(), sold: sold?.qty || 0, rating: { count: rows.length, avg: average(rows) } });
-});
-
-
-
-
-
-
-
-
-// Similar products + products that go with this one
-app.get('/api/products/:id/similar', async (req, res) => {
-  const { p } = await findVisible(req);
-  const sellers = await User.find({ role: p.retailer.role }).distinct('_id');
-  const [pool, orders] = await Promise.all([
-    Product.find({ _id: { $ne: p._id }, retailer: { $in: sellers } })
-      .select('-description').populate('retailer', 'name role').sort('-createdAt').limit(600).lean(),
-    Order.find({ status: 'paid', 'items.product': p._id }).select('items.product').limit(300).lean(),
-  ]);
-  // what else buyers put in the same order as this product
-  const bought = new Map();
-  for (const o of orders) {
-    for (const i of o.items) {
-      const key = String(i.product);
-      if (key !== String(p._id)) bought.set(key, (bought.get(key) || 0) + 1);
-    }
-  }
-  res.json(recommend(p, pool, bought)); // nothing found = empty list = the section stays hidden
-});
-
-
-
-
-
-  app.get('/api/products/:id/similar', async (req, res) => {
-  const { p } = await findVisible(req);
-  const sellers = await User.find({ role: p.retailer.role }).distinct('_id');
-  const pool = await Product.find({ _id: { $ne: p._id }, retailer: { $in: sellers } })
-    .populate('retailer', 'name role').sort('-createdAt').limit(400).lean();
-
-  const mine = words(p.title);
-  const found = pool.map((c) => {
-    const theirs = words(c.title);
-    const shared = mine.filter((w) => theirs.includes(w)).length;
-    // same product type: the last word of one title (e.g. "shoes") appears in the other
-    const sameType = mine.length > 0 && theirs.length > 0 && (theirs.includes(mine.at(-1)) || mine.includes(theirs.at(-1)));
-    return { c, ok: sameType || shared >= 3, score: shared * 2 + (sameType ? 5 : 0) + (c.category === p.category ? 1 : 0) };
-  }).filter((x) => x.ok).sort((a, b) => b.score - a.score).slice(0, 12).map((x) => x.c);
-
-  res.json(found); // nothing similar = empty list = the page shows no recommendation section
-});
-
-
-
-
-
-
-
-
-
-app.get('/api/products/:id/reviews', async (req, res) => {
-  const { p, me } = await findVisible(req);
-  const [product, store] = await Promise.all([
-    Review.find({ kind: 'product', product: p._id }).sort('-createdAt').lean(),
-    Review.find({ kind: 'store', seller: p.retailer._id }).sort('-createdAt').lean(),
-  ]);
-  const bought = async (filter) => !!me.id && !!(await Order.exists({ customer: me.id, status: 'paid', ...filter }));
-  res.json({
-    product: summary(product, me),
-    store: summary(store, me),
-    canReview: {
-      product: await bought({ 'items.product': p._id }),
-      store: await bought({ 'items.retailer': p.retailer._id }),
-    },
-  });
-});
-
-app.post('/api/products/:id/reviews', auth(), async (req, res) => {
-  const { p } = await findVisible(req);
-  const kind = req.body.kind === 'store' ? 'store' : 'product';
-  const rating = Number(req.body.rating);
-  if (!Number.isInteger(rating) || rating < 1 || rating > 5) fail(400, 'Choose 1 to 5 stars');
-  const text = String(req.body.text ?? '').trim().slice(0, 1000);
-  const bought = await Order.exists({
-    customer: req.user.id, status: 'paid',
-    ...(kind === 'store' ? { 'items.retailer': p.retailer._id } : { 'items.product': p._id }),
-  });
-  if (!bought) fail(403, 'Only buyers with a paid order can leave a review');
-  const user = await User.findById(req.user.id);
-  const filter = kind === 'store'
-    ? { kind, author: req.user.id, seller: p.retailer._id }
-    : { kind, author: req.user.id, product: p._id };
-  // one review per buyer: writing again updates the old one
-  await Review.findOneAndUpdate(filter, { ...filter, seller: p.retailer._id, authorName: user.name, rating, text },
-    { upsert: true, runValidators: true });
-  res.status(201).json({ ok: true });
 });
 
 // Checkout and orders (customers buy from retailers, retailers from wholesalers, wholesalers from manufacturers)
@@ -570,6 +421,7 @@ app.post('/api/inquiries/:id/reply', auth(), async (req, res) => {
   res.json({ ok: true });
 });
 
+app.use('/api/admin', adminRouter);
 app.use((err, req, res, next) => {
   uploadedFiles(req).forEach((f) => unlink(f.path).catch(() => {})); // a failed save never leaves files behind
   const status = err.status || (err.code === 11000 || ['ValidationError', 'CastError', 'MulterError'].includes(err.name) ? 400 : 500);
