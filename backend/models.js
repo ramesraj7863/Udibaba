@@ -7,15 +7,42 @@ export const User = model('User', new Schema({
   name: { type: String, required: true },
   email: { type: String, required: true, unique: true, lowercase: true },
   password: String, // empty for Google/Facebook accounts
-  role: { type: String, enum: ['customer', 'retailer', 'manufacturer', 'wholesaler'] }, // chosen after first sign-in
+  role: { type: String, enum: ['customer', 'retailer', 'manufacturer', 'wholesaler'], default: 'customer' },
 }));
+
+export const Verification = model('Verification', new Schema({
+  user: { type: Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
+  role: { type: String, enum: ['retailer', 'manufacturer', 'wholesaler'], required: true },
+  businessName: String,
+  registrationNumber: String,
+  pan: String,
+  vat: String,
+  address: String,
+  city: String,
+  phone: String,
+  businessEmail: String,
+  documents: [{ _id: false, key: String, file: String, originalName: String }], // files stay private in backend/documents
+  agreedAt: Date,
+  status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+  note: String, 
+  editUntil: Date, // the applicant can edit until this time (24 hours after submitting)
+  revisions: { type: Number, default: 0 }, // how many times they edited and resubmitted
+}, { timestamps: true }));
+
+export const Category = model('Category', new Schema({
+  name: { type: String, required: true, trim: true },
+  key: { type: String, required: true, unique: true }, // lowercase name, stops duplicates like "food" and "Food"
+  createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
+}, { timestamps: true }));
 
 export const Product = model('Product', new Schema({
   retailer: ref('User'), // the seller, whatever the seller type
   title: { type: String, required: true },
   category: { type: String, required: true },
   description: String,
-  image: String,
+  image: String,          // cover photo (first of images), kept so older screens still work
+  images: [String],       // all photos
+  videos: [String],       // all videos
   price: num(0.5),
   moq: num(1),
   bulkQty: num(1),
@@ -40,4 +67,15 @@ export const Inquiry = model('Inquiry', new Schema({
   text: { type: String, required: true },
   replies: [{ from: Schema.Types.ObjectId, name: String, text: String }],
   unread: [Schema.Types.ObjectId], // one entry per unread message
+}, { timestamps: true }));
+
+
+export const Review = model('Review', new Schema({
+  kind: { type: String, enum: ['product', 'store'], required: true },
+  product: { type: Schema.Types.ObjectId, ref: 'Product' }, // only set for product reviews
+  seller: ref('User'),
+  author: ref('User'),
+  authorName: String,
+  rating: { type: Number, required: true, min: 1, max: 5 },
+  text: { type: String, trim: true, maxlength: 1000, default: '' },
 }, { timestamps: true }));
